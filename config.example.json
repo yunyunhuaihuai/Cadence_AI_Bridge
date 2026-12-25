@@ -1,0 +1,36 @@
+{
+    "project": "MY_PROJECT",
+    "sync_root": "D:\\Cadence_Sync",
+    "automation_dir": "D:\\Cadence_Sync\\_Automation",
+    "source_lib": "D:\\Cadence_Projects\\MY_PROJECT\\LIB",
+    "cadence_exe": "D:\\Cadence\\SPB_17.4\\tools\\bin\\padstack_editor.exe",
+    "cadence_version": "17.4-2019",
+    "freefilesync_exe": "C:\\Program Files\\FreeFileSync\\FreeFileSync.exe",
+    "snapshot_batch": "D:\\Cadence_Sync\\_Automation\\config\\snapshot.ffs_batch",
+    "latest_batch": "D:\\Cadence_Sync\\_Automation\\config\\latest.ffs_batch",
+    "sync_enabled": false,
+    "timeout_seconds": 60,
+    "stability_wait_seconds": 1.5,
+    "backoff_seconds": [60, 300, 900, 1800],
+    "padstack_svg": false,
+    "review": {
+        "revision": 3,
+        "pcb_product": "Allegro_performance",
+        "defer_allegro_when_editing": false,
+        "ghostscript": "tools/ghostscript/bin/gswin64c.exe",
+        "capture_postscript_printer": "OrCADPS_17.4",
+        "capture": {
+            "worker_revision": 2,
+            "automatic_pdf": true,
+            "automatic_drc": true,
+            "timeout_seconds": 90,
+            "profile_ini": "D:\\Cadence\\SPB_Data\\cdssetup\\OrCAD_Capture\\17.4.0\\Capture.ini"
+        },
+        "SCH": {
+            "MY_DESIGN": {"source": "SCH/MY_DESIGN.DSN"}
+        },
+        "PCB": {
+            "MY_DESIGN": {"source": "SCH/allegro/MY_DESIGN.brd"}
+        }
+    }
+}

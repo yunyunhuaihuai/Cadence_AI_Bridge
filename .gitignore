@@ -1,0 +1,63 @@
+# Local configs & credentials
+config.json
+*.local.json
+*.ffs_batch
+*.ffs_real
+*.ffs_gui
+*.ffs_db
+sync.ffs_lock
+Capture.ini
+allegro.mru
+allegro.ini
+spinfo.ini
+
+# Runtime logs, locks, caches & temp files
+*.log
+*.lock
+*.pid
+*.tmp
+*.bak
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Sync outputs & workspace folders
+snapshots/
+staging/
+state/
+logs/
+inbox/
+latest.json
+
+# Cadence project files & exported artifacts
+*.brd
+*.dsn
+*.opj
+*.olb
+*.pad
+*.dra
+*.psm
+*.bsm
+*.fsm
+*.ssm
+*.osm
+*.drc
+*.jrl
+*.lck
+*.sav
+*.tag
+*.dbk
+*.pxml
+*.dat
+*.ps
+*.pdf
+*.xml
+*.csv
+*.tsv
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
