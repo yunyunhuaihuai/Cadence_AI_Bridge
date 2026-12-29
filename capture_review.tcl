@@ -84,6 +84,15 @@ proc siReviewPdf {folder workDesign workProject ghostscript printer} {
 }
 
 proc siReviewOpen {workDesign workProject} {
+    set existing [GetActivePMDesign]
+    if {$existing ne "NULL"} {
+        set name [DboTclHelper_sMakeCString]
+        $existing GetName $name
+        set active [file normalize [DboTclHelper_sGetConstCharPtr $name]]
+        if {[string equal -nocase $active [file normalize $workDesign]]} {
+            return $active
+        }
+    }
     siReviewProgress "opening staged project"
     Open $workProject
     set design [GetActivePMDesign]

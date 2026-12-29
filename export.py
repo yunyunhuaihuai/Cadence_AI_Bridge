@@ -1,9 +1,11 @@
 import argparse, datetime, hashlib, json, logging, msvcrt, os, pathlib, shutil, subprocess, sys, time, uuid, xml.etree.ElementTree as ET
-import allegro_job, lib_parser, review
+import re
+import allegro_job, lib_parser, mirror_publish, review
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 AUTO = SCRIPT_DIR.parent if SCRIPT_DIR.parent.name == '_Automation' else SCRIPT_DIR / '_Automation'
 ROOT = AUTO.parent if SCRIPT_DIR.parent.name == '_Automation' else SCRIPT_DIR
 LIB_SCHEMA_REVISION = 2
+MAX_FOLLOWUP_ROUNDS = 3
 
 def digest(p):
     h = hashlib.sha256()
@@ -53,7 +55,7 @@ def cleanup_stale_staging(staging_dir, max_age_seconds=3600):
     if not staging_dir.is_dir():
         return
     cutoff = time.time() - max_age_seconds
-    prefixes = ('review-', 'work-', 'snapshot-', 'pcb-job-')
+    prefixes = ('review-', 'work-', 'snapshot-', 'pcb-job-', 'publish-')
     for child in staging_dir.iterdir():
         if not child.is_dir() or not child.name.startswith(prefixes):
             continue
@@ -141,17 +143,75 @@ def sync_pending(cfg, state, state_file, project_dir):
     logging.info('云端两阶段同步完成: %s',state['cloud_version'])
     return True
 
+def mirror_current_dir(cfg):
+    pub = cfg.get('publish_dir')
+    if not pub:
+        return None
+    return pathlib.Path(pub) / cfg['project'] / 'current'
+
+def publish_to_mirror_and_update_state(cfg, state, state_file, snapshot_dir, version):
+    current_dir = mirror_current_dir(cfg)
+    try:
+        prev = state.get('published_version')
+        previous = snapshot_dir.parent / prev if prev and re.fullmatch(r'\d{8}T\d{6}-[a-f0-9]{8}', prev) else None
+        stats = mirror_publish.publish_snapshot_to_mirror(
+            snapshot_dir, current_dir, AUTO / 'staging', previous_snapshot=previous,
+            source_root=pathlib.Path(cfg['source_lib']).parent,
+            previous_sha=state.get('published_manifest_sha256'), progress=cfg.get('_progress'))
+        state['published_manifest_sha256'] = stats['manifest_sha256']
+        state['published_version'] = version
+        if not cfg.get('sync_enabled'):
+            state.pop('pending', None)
+        write_json(state_file, state)
+        logging.info('镜像目录增量发布完成: %s updated=%d skipped=%d deleted=%d preserved=%d',
+                     version, stats['updated'], stats['skipped'], stats['deleted'], stats['preserved_stale_files'])
+        return True, stats, None
+    except Exception as exc:
+        logging.exception('镜像目录发布失败（保留本地快照 %s 待下次恢复）', version)
+        return False, None, str(exc)
+
+def active_backoff(records, current):
+    live = {'LIB/' + rel for rel in current}
+    return {key: value for key, value in records.items()
+            if not key.startswith('LIB|') or key.split('|', 3)[-1] in live}
+
+
+def expired_snapshots(snapshots, state, cfg):
+    protected = {state.get('local_version'), state.get('published_version'),
+                 (state.get('pending') or {}).get('version')}
+    if cfg.get('sync_enabled') or not cfg.get('publish_dir'):
+        protected.add(state.get('cloud_version'))
+    versions = []
+    for path in snapshots.iterdir():
+        if not re.fullmatch(r'\d{8}T\d{6}-[a-f0-9]{8}', path.name) or path.resolve() != path.absolute():
+            continue
+        manifest = mirror_publish._load_manifest_if_valid(path / 'manifest.json')
+        if manifest and manifest.get('version') == path.name and manifest.get('project') == cfg['project']:
+            versions.append(path)
+    for path in sorted(versions, reverse=True)[2:]:
+        if path.name not in protected:
+            yield path
+
+
 def run(cfg, state, state_file, force):
     lib=pathlib.Path(cfg['source_lib']); project_dir=pathlib.Path(cfg.get('output_dir', str(ROOT/cfg['project']))); snapshots=project_dir/'snapshots'; snapshots.mkdir(parents=True,exist_ok=True)
+    current_dir = mirror_current_dir(cfg)
     if not lib.is_dir(): raise RuntimeError('源 LIB 不存在: '+str(lib))
     cleanup_stale_staging(AUTO / 'staging')
-    cloud_ready=sync_pending(cfg,state,state_file,project_dir)
+    cloud_ready = sync_pending(cfg,state,state_file,project_dir) if cfg.get('sync_enabled') else True
     wait_for_stable_sources(lib, cfg.get('review'), wait_seconds=float(cfg.get('stability_wait_seconds', 1.5)))
+    progress = cfg.get('_progress', lambda *args: None)
+    progress("检查源文件及缓存")
     current=files_scan(lib); previous=state.get('sources',{}); old_version=state.get('local_version'); old=snapshots/old_version if old_version else None
     project = review.Project(cfg, AUTO, digest, invoke, write_json) if 'review' in cfg else None
+    if project:
+        project.progress = progress
     review_items = project.scan() if project else []
     review_sources = [item['inputs'] for item in review_items]
-    backoff = dict(state.get('backoff', {}))
+    backoff = active_backoff(state.get('backoff', {}), current)
+    if backoff != state.get('backoff', {}):
+        state['backoff'] = backoff
+        write_json(state_file, state)
     backoff_schedule = tuple(cfg.get('backoff_seconds', [60, 300, 900, 1800]))
     now_ts = datetime.datetime.now().timestamp()
 
@@ -176,10 +236,25 @@ def run(cfg, state, state_file, force):
                     retry_needed = True
 
     if current==previous and review_sources==state.get('review_sources', []) and state.get('lib_revision')==LIB_SCHEMA_REVISION and old and old.exists() and not force and not retry_needed:
-        logging.info('源文件未变化（或异常项处于退避/暂缓期），跳过导出'); return
+        if current_dir is not None:
+            needs_repair = state.get('published_version') != old_version or not state.get('published_manifest_sha256')
+            repair_reason = f"published_version({state.get('published_version')}) != local_version({old_version})" if needs_repair else ''
+            if not needs_repair:
+                needs_repair, repair_reason = mirror_publish.check_mirror_needs_repair(current_dir, old_version, old, state['published_manifest_sha256'])
+            if needs_repair:
+                logging.info('镜像目录触发最小补写/自愈（不启动 Cadence）: %s', repair_reason)
+                ok, stats, err = publish_to_mirror_and_update_state(cfg, state, state_file, old, old_version)
+                old_manifest = json.loads((old / 'manifest.json').read_text(encoding='utf-8')) if (old / 'manifest.json').is_file() else None
+                return {'did_work': True, 'needs_followup': False, 'version': old_version,
+                        'manifest': old_manifest, 'publish_stats': stats, 'mirror_error': err, 'repaired': True}
+        logging.info('源文件未变化（或异常项处于退避/暂缓期），跳过导出')
+        return {'did_work': False, 'needs_followup': False, 'version': old_version,
+                'manifest': None, 'publish_stats': None, 'mirror_error': None, 'repaired': False}
     # Keep the existing pending version until successfully uploaded. A changed source may still be exported locally.
     if state.get('pending') and cfg.get('sync_enabled') and not cloud_ready:
-        logging.warning('已有待上传版本，先重试同步，避免覆盖待发布索引'); return
+        logging.warning('已有待上传版本，先重试同步，避免覆盖待发布索引')
+        return {'did_work': False, 'needs_followup': False, 'version': old_version,
+                'manifest': None, 'publish_stats': None, 'mirror_error': None, 'repaired': False}
     version=datetime.datetime.now().strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex[:8]
     temp=AUTO/'staging'/('snapshot-'+version); temp.mkdir(parents=True)
     entries=[]; failures=False
@@ -211,6 +286,7 @@ def run(cfg, state, state_file, force):
         allegro_exe = pathlib.Path(cfg['cadence_exe']).parent / 'allegro.exe'
         pcb_product = cfg.get('review', {}).get('pcb_product', 'Allegro_performance')
         if pads_to_export or dras_to_export:
+            progress(f'解析元件库 · {len(pads_to_export)} 个焊盘，{len(dras_to_export)} 个封装')
             libwork = AUTO / 'staging' / ('lib-job-' + uuid.uuid4().hex)
             staged_lib = libwork / 'LIB'
             try:
@@ -335,6 +411,7 @@ def run(cfg, state, state_file, force):
         if project:
             entries.extend(project.export(review_items, temp, old, state.get('entries', []), force,
                                           backoff=backoff, backoff_schedule=backoff_schedule))
+        progress('校验导出结果并生成快照')
         # Abort if the source changed during the run; next invocation will retry.
         if files_scan(lib)!=current or (project and [item['inputs'] for item in project.scan()] != review_sources):
             raise RuntimeError('导出期间源文件发生变化；本轮不发布')
@@ -345,19 +422,73 @@ def run(cfg, state, state_file, force):
         # Include summary in manifest hashes, excluding manifest itself.
         manifest['outputs_sha256']['summary.md']=digest(temp/'summary.md'); write_json(temp/'manifest.json',manifest)
         os.replace(temp,snapshots/version)
-        state.update({'local_version':version,'sources':current if not failures else {},'review_sources':review_sources,'lib_revision':LIB_SCHEMA_REVISION,'entries':entries,'backoff':backoff,'pending':{'version':version,'snapshot_uploaded':False}}); write_json(state_file,state)
+        state.update({'local_version':version,'sources':current if not failures else {},'review_sources':review_sources,'lib_revision':LIB_SCHEMA_REVISION,'entries':entries,'backoff':backoff})
+        if cfg.get('sync_enabled'):
+            state['pending'] = {'version': version, 'snapshot_uploaded': False}
+        write_json(state_file,state)
         logging.info('本地快照已发布 %s 状态 %s',version,manifest['status'])
-        sync_pending(cfg,state,state_file,project_dir)
-        # Retain cloud version and pending version even if that means temporarily exceeding two.
-        protected={state.get('local_version'),state.get('cloud_version'),state.get('pending',{}).get('version')}
-        allvers=sorted((p for p in snapshots.iterdir() if p.is_dir()),key=lambda p:p.name,reverse=True)
-        protected.update(p.name for p in allvers[:2])
-        for p in allvers:
-            if p.name not in protected: shutil.rmtree(p)
+        publish_stats = None
+        mirror_error = None
+        if current_dir is not None:
+            publish_ok, publish_stats, mirror_error = publish_to_mirror_and_update_state(cfg, state, state_file, snapshots/version, version)
+        if cfg.get('sync_enabled'):
+            sync_pending(cfg,state,state_file,project_dir)
+        for path in expired_snapshots(snapshots, state, cfg):
+            shutil.rmtree(path)
+        needs_followup = False
+        publish_ready = (mirror_error is None) if current_dir is not None else (not state.get('pending'))
+        if publish_ready:
+            try:
+                after_lib = files_scan(lib)
+                after_review = [item['inputs'] for item in project.scan()] if project else []
+                if after_lib != current or after_review != review_sources:
+                    logging.info('检测到发布期间源文件有新保存，准备执行后续增量导出')
+                    needs_followup = True
+            except OSError as exc:
+                logging.warning('发布后复扫源文件遇到瞬时访问异常（%s），将执行后续增量导出复查', exc)
+                needs_followup = True
+        return {'did_work': True, 'needs_followup': needs_followup, 'version': version,
+                'manifest': manifest, 'publish_stats': publish_stats, 'mirror_error': mirror_error, 'repaired': False}
     finally:
         if temp.exists(): shutil.rmtree(temp,ignore_errors=True)
 
-def main():
+def emit_run_notification(cfg, summary, elapsed_s):
+    if not cfg.get('notify_enabled', False):
+        return
+    if not summary.get('did_work') and not summary.get('fatal_error'):
+        return
+    project = cfg['project']
+    drive_running = mirror_publish.is_drive_fs_running()
+    drive_note = '' if drive_running else '\nGoogle Drive 客户端未运行，启动后将自动上传'
+    updated = summary.get('total_updated', 0)
+    elapsed_txt = f'{elapsed_s:.1f}s'
+    if summary.get('fatal_error'):
+        title = f'🔴 {project} 同步失败'
+        body = f"导出异常：{summary['fatal_error'][:140]}\n已保留已有本地快照，耗时 {elapsed_txt}{drive_note}"
+        mirror_publish.notify_windows(title, body, silent=False)
+        return
+    if summary.get('mirror_error'):
+        title = f'🔴 {project} 写入镜像目录失败'
+        body = f"错误：{summary['mirror_error'][:140]}\n已保留本地快照 {summary.get('version') or ''}，下次运行将自动补写{drive_note}"
+        mirror_publish.notify_windows(title, body, silent=False)
+        return
+    level, detail = mirror_publish.classify_manifest_for_notification(summary.get('manifest') or {})
+    if level == 'error':
+        title = f'🔴 {project} 导出存在失败项'
+        body = f"异常：{detail[:140]}\n更新 {updated} 个文件，耗时 {elapsed_txt}；已保留本地快照{drive_note}"
+        mirror_publish.notify_windows(title, body, silent=False)
+    elif level == 'warning':
+        action = '已自愈补写' if summary.get('repaired') else '已写入 Google Drive 同步目录'
+        title = f'🟡 {project} {action}（含已知限制）'
+        body = f"更新 {updated} 个文件，耗时 {elapsed_txt}\n限制：{detail[:120]}{drive_note}"
+        mirror_publish.notify_windows(title, body, silent=True)
+    else:
+        action = '已自愈补写' if summary.get('repaired') else '已写入 Google Drive 同步目录'
+        title = f'🟢 {project} {action}'
+        body = f"更新 {updated} 个文件，耗时 {elapsed_txt}{drive_note}"
+        mirror_publish.notify_windows(title, body, silent=True)
+
+def main(dialog=None):
     global ROOT, AUTO
     parser=argparse.ArgumentParser(); parser.add_argument('--config',default=str(SCRIPT_DIR/'config.json')); parser.add_argument('--force',action='store_true'); parser.add_argument('--sync-handoff',action='store_true'); args=parser.parse_args()
     cfg_path = pathlib.Path(args.config)
@@ -374,18 +505,62 @@ def main():
     try:
         msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
     except OSError: logging.info('已有任务运行，跳过'); return
+    start_t = time.monotonic()
+    summary = {'did_work': False, 'total_updated': 0, 'version': None, 'manifest': None,
+               'mirror_error': None, 'fatal_error': None, 'repaired': False}
     try:
         state=json.loads(state_file.read_text(encoding='utf-8')) if state_file.exists() else {}
         if args.sync_handoff:
+            if cfg.get('publish_dir'):
+                res = mirror_publish.publish_handoff_to_mirror(ROOT / '交接文档.md', cfg['publish_dir'], AUTO / 'staging')
+                logging.info('交接文档镜像同步完成: %s', res)
+                return
             result = invoke_ffs([cfg['freefilesync_exe'], cfg['snapshot_batch']], ROOT, cfg['timeout_seconds']*10)
             if result.returncode:
                 raise RuntimeError(f'交接文档同步失败，退出码 {result.returncode}')
             return
-        for attempt in range(2):
-            try: run(cfg,state,state_file,args.force); break
-            except RuntimeError as e:
-                if '导出期间源文件发生变化' in str(e) and attempt==0: logging.warning('%s，重试',e); time.sleep(2); continue
-                raise
-    except Exception: logging.exception('任务失败'); raise
+        if dialog:
+            cfg["_progress"] = dialog.progress
+        force_run = args.force
+        for round_idx in range(MAX_FOLLOWUP_ROUNDS + 1):
+            outcome = None
+            for attempt in range(2):
+                try:
+                    if dialog and not dialog.confirm_save(cfg, state):
+                        if summary['did_work']:
+                            dialog.finish(summary)
+                        return
+                    outcome = run(cfg, state, state_file, force_run)
+                    break
+                except RuntimeError as e:
+                    if '导出期间源文件发生变化' in str(e) and attempt == 0:
+                        logging.warning('%s，重试', e)
+                        time.sleep(2)
+                        continue
+                    raise
+            force_run = False
+            if outcome and outcome.get('did_work'):
+                summary['did_work'] = True
+                summary['version'] = outcome.get('version')
+                summary['manifest'] = outcome.get('manifest')
+                summary['mirror_error'] = outcome.get('mirror_error')
+                summary['repaired'] = bool(outcome.get('repaired'))
+                if outcome.get('publish_stats'):
+                    summary['total_updated'] += int(outcome['publish_stats'].get('updated', 0))
+            if not (outcome and outcome.get('needs_followup')):
+                break
+            if round_idx == MAX_FOLLOWUP_ROUNDS:
+                logging.warning('发布期间连续检测到源文件变化，已达单次最大跟进轮数（%d），留待下次触发处理', MAX_FOLLOWUP_ROUNDS)
+                break
+        if dialog:
+            dialog.finish(summary)
+        else:
+            emit_run_notification(cfg, summary, time.monotonic() - start_t)
+    except Exception as exc:
+        summary['fatal_error'] = str(exc)
+        logging.exception('任务失败')
+        if not dialog:
+            emit_run_notification(cfg, summary, time.monotonic() - start_t)
+        raise
     finally: lock.seek(0); msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1); lock.close()
 if __name__=='__main__': main()

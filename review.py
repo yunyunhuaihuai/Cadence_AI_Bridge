@@ -25,6 +25,86 @@ from capture_job import export_capture, tcl_path
 SCRIPTS = Path(__file__).resolve().parent
 SKIP_DIR = re.compile(r"^(?:[_.].*|backups?|temp|tmp|autosave|archive|old)$", re.I)
 SKIP_STEM = re.compile(r"(?:^|[_. -])(?:backup|bak|autosave|recovery|temp|tmp)(?:$|[_. -])|~$", re.I)
+_OPJ_NOISE_KEYS = {
+    "globalstate",
+    "partmruselector",
+    "mpssessionname",
+    "lastusedlibrarybrowsedirectory",
+    "docked",
+    "docking_position",
+}
+_OPJ_SW_DATE_RE = re.compile(r"-\[\d{1,2}/\d{1,2}/\d{2,4}\]")
+
+
+def _parse_opj_sexp(text):
+    """Parse an OrCAD OPJ S-expression into nested lists and (is_quoted, value) tokens."""
+    n = len(text)
+    i = 0
+    stack = [[]]
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "(":
+            node = []
+            stack[-1].append(node)
+            stack.append(node)
+            i += 1
+        elif ch == ")":
+            if len(stack) <= 1:
+                raise ValueError(f"Unmatched ')' at offset {i}")
+            stack.pop()
+            i += 1
+        elif ch == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 1
+            if j >= n:
+                raise ValueError(f"Unterminated string starting at offset {i}")
+            stack[-1].append(("str", text[i + 1:j]))
+            i = j + 1
+        else:
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in '()"':
+                j += 1
+            stack[-1].append(("sym", text[i:j]))
+            i = j
+    if len(stack) != 1:
+        raise ValueError(f"Unclosed '(' count={len(stack) - 1}")
+    return stack[0]
+
+
+def _filter_opj_node(nodes):
+    cleaned = []
+    for item in nodes:
+        if isinstance(item, list):
+            if item and isinstance(item[0], tuple) and item[0][0] == "sym":
+                head = item[0][1].casefold()
+                if head in _OPJ_NOISE_KEYS:
+                    continue
+                if head == "softwareversion" and len(item) >= 2 and isinstance(item[1], tuple) and item[1][0] == "str":
+                    val = _OPJ_SW_DATE_RE.sub("", item[1][1])
+                    cleaned.append([item[0], ("str", val), *_filter_opj_node(item[2:])])
+                    continue
+            cleaned.append(_filter_opj_node(item))
+        else:
+            cleaned.append(item)
+    return cleaned
+
+
+def opj_config_digest(path):
+    """Return SHA-256 of OPJ functional config with UI/MRU/session noise stripped."""
+    p = Path(path)
+    raw = p.read_bytes()
+    try:
+        text = raw.decode("latin-1")
+        parsed = _parse_opj_sexp(text)
+        filtered = _filter_opj_node(parsed)
+        canonical = json.dumps(filtered, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        return hashlib.sha256(canonical).hexdigest()
+    except Exception as exc:
+        logging.warning("OPJ S-expression 清洗回退至原文哈希（%s）：%s", p.name, exc)
+        return hashlib.sha256(raw).hexdigest()
 STATUS = {
     "success": "已验证", "partial": "部分完成", "not_applicable": "不适用",
     "missing": "缺失", "no_source": "无源文件", "stale": "已过期",
@@ -99,6 +179,8 @@ def copy_schematic_pdf(src, dest):
 
 
 class Project:
+    progress = staticmethod(lambda *args: None)
+
     def __init__(self, cfg, automation, digest, invoke, write_json):
         self.cfg = cfg
         self.options = cfg["review"]
@@ -110,7 +192,9 @@ class Project:
         self.write_json = write_json
         self.bin = Path(cfg["cadence_exe"]).parent
         self.timeout = cfg["timeout_seconds"]
-        self.capture = self.options.get("capture", {})
+        self.capture = dict(self.options.get("capture", {}))
+        # Exclude hidden_desktop from cache identity so flipping the rollback switch never forces re-export.
+        self.capture_cache_cfg = {k: v for k, v in self.capture.items() if k != "hidden_desktop"}
 
     def files(self, sub, suffixes):
         return sorted(
@@ -121,14 +205,18 @@ class Project:
             and p.resolve().is_relative_to(self.root.resolve())
         )
 
-    def item(self, module, kind, path, design=None, key=None, settings=None, extra=()):
+    def item(self, module, kind, path, design=None, key=None, settings=None, extra=(), hash_overrides=None):
         rel = path.relative_to(self.root).as_posix() if path else None
         entry = {
             "module": module, "design": design, "file_type": kind, "source_path": rel,
             "source_sha256": self.digest(path) if path else None,
             "source_saved_at": file_time(path) if path else None,
         }
-        deps = {p.relative_to(self.root).as_posix(): self.digest(p) for p in extra if p.is_file()}
+        overrides = hash_overrides or {}
+        deps = {
+            p.relative_to(self.root).as_posix(): overrides.get(p, self.digest(p))
+            for p in extra if p.is_file()
+        }
         inputs = {k: v for k, v in entry.items() if k != "source_saved_at"}
         inputs.update(revision=self.options["revision"], cadence=self.cfg["cadence_version"],
                       settings=settings or {}, dependencies=deps, discovery_status=key)
@@ -160,16 +248,21 @@ class Project:
                     libs = self.files("LIB", {".olb"})
                     report = next((p for p in path.parent.iterdir()
                                    if p.name.casefold() == (path.stem + ".drc").casefold()), None)
-                    extras = ([opj] if opj else []) + libs
+                    opj_overrides = {opj: opj_config_digest(opj)} if opj else {}
                     for kind in ("schematic_pdf", "drc", "pcb_netlist"):
-                        dependencies = extras if kind != "pcb_netlist" else libs
-                        if report and kind == "drc":
-                            dependencies = [*dependencies, report]
-                        item = self.item(module, kind, path, design, settings=settings, extra=dependencies)
+                        if kind == "drc":
+                            dependencies = ([opj] if opj else []) + libs + ([report] if report else [])
+                            overrides = opj_overrides
+                        else:
+                            # schematic_pdf and pcb_netlist depend on DSN + OLB only (OPJ UI changes ignored).
+                            dependencies = libs
+                            overrides = None
+                        item = self.item(module, kind, path, design, settings=settings,
+                                         extra=dependencies, hash_overrides=overrides)
                         item["opj"] = opj
                         item["report"] = report
                         if kind != "pcb_netlist":
-                            item["inputs"]["capture"] = self.capture
+                            item["inputs"]["capture"] = dict(self.capture_cache_cfg)
                             self.scan_receipt(item)
                         items.append(item)
                 else:
@@ -188,7 +281,7 @@ class Project:
         if e["module"] == "SCH":
             deps = {k: v for k, v in item["inputs"]["dependencies"].items()
                     if Path(k).suffix.lower() != ".drc"}
-            recipe = {"dependencies": deps, "capture": self.capture}
+            recipe = {"dependencies": deps, "capture": self.capture_cache_cfg}
             version += "-" + hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()[:10]
         return self.inbox / e["module"] / e["design"] / version
 
@@ -210,20 +303,31 @@ class Project:
         inputs = {rel: item["entry"]["source_sha256"], **item["inputs"]["dependencies"]}
         for name, sha in inputs.items():
             source = self.root / name
-            if source.suffix.lower() == ".drc" or (source.suffix.lower() == ".opj" and not include_opj):
+            if source.suffix.lower() in (".drc", ".opj"):
                 continue
             target = dest / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
             if self.digest(target) != sha:
                 raise ValueError(f"复制期间源文件发生变化：{name}")
-            if target.suffix.lower() == ".opj":
-                text = target.read_bytes().decode("latin-1")
-                for root in (str(self.root), self.root.as_posix()):
-                    text = re.sub(re.escape(root), lambda _: str(dest), text, flags=re.I)
-                # Capture persists absolute report/session paths in OPJ files.
-                text = re.sub(r'(?im)^\s*\("?DRC_Report_File"?\s+"[^"]*"\)', "", text)
-                target.write_bytes(text.encode("latin-1"))
+        if include_opj and item.get("opj") and Path(item["opj"]).is_file():
+            opj_src = Path(item["opj"])
+            opj_rel = opj_src.relative_to(self.root).as_posix()
+            opj_raw_sha = self.digest(opj_src)
+            opj_dst = dest / opj_rel
+            opj_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(opj_src, opj_dst)
+            if self.digest(opj_dst) != opj_raw_sha:
+                raise ValueError(f"复制期间 OPJ 源文件发生变化：{opj_rel}")
+            dep_digest = item["inputs"]["dependencies"].get(opj_rel)
+            if dep_digest and opj_config_digest(opj_dst) != dep_digest:
+                raise ValueError(f"复制期间 OPJ 有效配置发生变化：{opj_rel}")
+            text = opj_dst.read_bytes().decode("latin-1")
+            for root in (str(self.root), self.root.as_posix()):
+                text = re.sub(re.escape(root), lambda _: str(dest), text, flags=re.I)
+            # Capture persists absolute report/session paths in OPJ files.
+            text = re.sub(r'(?im)^\s*\("?DRC_Report_File"?\s+"[^"]*"\)', "", text)
+            opj_dst.write_bytes(text.encode("latin-1"))
         return dest / rel
 
     def prepare(self, item):
@@ -270,6 +374,29 @@ class Project:
         script += f"source -encoding utf-8 {tcl_path(SCRIPTS / 'capture_drc.tcl')}\n"
         return script + f"siReviewDrc {args} {int(automatic)}\n"
 
+    def capture_script_merged(self, folder, dsn, opj):
+        gs = tcl_path(self.auto / self.options["ghostscript"])
+        printer = "{" + self.options["capture_postscript_printer"] + "}"
+        return (
+            f"source -encoding utf-8 {tcl_path(SCRIPTS / 'capture_review.tcl')}\n"
+            f"source -encoding utf-8 {tcl_path(SCRIPTS / 'capture_drc.tcl')}\n"
+            f"set _siPdfErr [catch {{siReviewPdf {folder} {dsn} {opj} {gs} {printer}}} _siPdfMsg]\n"
+            f"set _siOut [open [file join {folder} pdf-status.txt] w]\n"
+            f"fconfigure $_siOut -encoding utf-8\n"
+            f"puts $_siOut $_siPdfErr\n"
+            f"puts $_siOut $_siPdfMsg\n"
+            f"close $_siOut\n"
+            f"set _siDrcErr [catch {{siReviewDrc {folder} {dsn} {opj} 1}} _siDrcMsg]\n"
+            f"set _siOut [open [file join {folder} drc-status.txt] w]\n"
+            f"fconfigure $_siOut -encoding utf-8\n"
+            f"puts $_siOut $_siDrcErr\n"
+            f"puts $_siOut $_siDrcMsg\n"
+            f"close $_siOut\n"
+            f"if {{$_siPdfErr != 0 || $_siDrcErr != 0}} {{\n"
+            f"    error \"pdfErr=$_siPdfErr ($_siPdfMsg) | drcErr=$_siDrcErr ($_siDrcMsg)\"\n"
+            f"}}\n"
+        )
+
     def capture_artifact(self, item, work, kind):
         folder = work / "capture"
         folder.mkdir()
@@ -279,103 +406,212 @@ class Project:
         shutil.copy2(dsn, folder / "capture-input.dsn")
         script = self.capture_script(kind, tcl_path(folder), tcl_path(dsn), tcl_path(opj), True)
         export_capture(self.bin / "Capture.exe", folder, script, self.capture["timeout_seconds"],
-                       Path(self.capture["profile_ini"]))
+                       Path(self.capture["profile_ini"]),
+                       hidden_desktop=bool(self.capture.get("hidden_desktop", False)))
         return folder
+
+    def capture_artifact_merged(self, pdf_item, drc_item, work):
+        folder = work / "capture"
+        folder.mkdir()
+        staged_project = folder / "project"
+        # Use drc_item when copying so OPJ effective config hash is also validated.
+        dsn = self.copy_source(drc_item, staged_project, include_opj=True)
+        opj = staged_project / drc_item["opj"].relative_to(self.root) if drc_item["opj"] else dsn
+        shutil.copy2(dsn, folder / "capture-input.dsn")
+        script = self.capture_script_merged(tcl_path(folder), tcl_path(dsn), tcl_path(opj))
+        merged_timeout = max(int(self.capture["timeout_seconds"]), int(self.capture["timeout_seconds"] * 1.5))
+        export_capture(self.bin / "Capture.exe", folder, script, merged_timeout,
+                       Path(self.capture["profile_ini"]),
+                       hidden_desktop=bool(self.capture.get("hidden_desktop", False)),
+                       allow_script_error=True)
+        return folder
+
+    def _read_merged_task_error(self, folder, prefix):
+        status_file = folder / f"{prefix}-status.txt"
+        if not status_file.is_file():
+            return f"合并会话未产生 {prefix}-status.txt"
+        lines = status_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        if not lines or lines[0].strip() != "0":
+            return " ".join(lines[1:]).strip() or f"合并会话 {prefix} 执行失败"
+        return None
 
     def export(self, items, snapshot, old, old_entries, force, backoff=None, backoff_schedule=(60, 300, 900, 1800)):
         previous = {(e.get("module"), e.get("design"), e.get("file_type"), e.get("source_path")): e
                     for e in old_entries}
         backoff = backoff if backoff is not None else {}
         now_ts = datetime.datetime.now().timestamp()
-        entries = []
-        for item in items:
-            entry = dict(item["entry"], inputs=item["inputs"], outputs_sha256={}, export_time=None)
-            module, design, kind = entry["module"], entry["design"], entry["file_type"]
-            if item["key"]:
-                entry.update(status=item["key"], notes=[str(item["inputs"]["settings"].get("source", ""))])
-                entries.append(entry)
-                continue
-            key = (module, design, kind, entry["source_path"])
-            bkey = "|".join(str(x or "") for x in key)
+
+        def is_reusable(item, key, bkey):
             cached = previous.get(key, {})
             hashes = cached.get("outputs_sha256", {})
             reusable_status = cached.get("status") in {"success", "not_applicable", "awaiting_export", "awaiting_drc"}
-            if (not force and old and reusable_status and bkey not in backoff and cached.get("inputs") == item["inputs"]
-                    and all((old / p).is_file() and self.digest(old / p) == h for p, h in hashes.items())):
-                for rel in hashes:
-                    dest = snapshot / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(old / rel, dest)
-                backoff.pop(bkey, None)
-                entries.append(dict(cached, reused=True))
-                continue
-            binfo = backoff.get(bkey)
-            if (not force and binfo and binfo.get("source_sha256") == entry["source_sha256"]
-                    and now_ts < float(binfo.get("next_retry_ts", 0))):
-                retry_str = datetime.datetime.fromtimestamp(binfo["next_retry_ts"]).astimezone().isoformat(timespec="seconds")
-                logging.warning("跳过退避中的导出项 %s（连续失败 %s 次，下次重试 %s）：%s",
-                                bkey, binfo.get("consecutive_failures"), retry_str, binfo.get("last_error"))
-                entry.update(
-                    status="failed",
-                    notes=[f"异常退避中（连续失败 {binfo.get('consecutive_failures', 1)} 次，下次重试 {retry_str}）。上次错误：{binfo.get('last_error', '')}"],
-                    export_time=now(),
-                    reused=False,
-                    outputs_sha256={},
-                )
-                entries.append(entry)
-                continue
-            out = snapshot / module / design
-            out.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=self.auto / "staging", prefix="review-",
-                                             ignore_cleanup_errors=True) as temp:
-                result = Path(temp) / "output"
-                result.mkdir()
-                try:
-                    status, details = getattr(self, kind)(item, Path(temp), result)
-                except Exception as error:
-                    logging.exception("审查导出失败 %s %s", entry["source_path"], kind)
-                    status, details = "failed", [str(error)]
-                    shutil.rmtree(result)
-                    result.mkdir()
-                if (kind == "schematic_pdf" and status == "awaiting_export"
-                        and cached.get("source_sha256") != entry["source_sha256"]
-                        and cached.get("status") in {"success", "stale"}):
-                    status = "stale"
-                    details.insert(0, "DSN 已保存新版本，等待从新工作副本导出。")
-                auto_err = (kind in {"schematic_pdf", "drc"}
-                            and status in {"awaiting_export", "awaiting_drc"}
-                            and any(any(tok in d for tok in ("弹窗", "许可证", "超时", "失败", "退出")) for d in details))
-                if status in {"failed", "partial"} or auto_err:
-                    prev_fail = binfo.get("consecutive_failures", 0) if (binfo and binfo.get("source_sha256") == entry["source_sha256"]) else 0
-                    fail_count = prev_fail + 1
-                    delay = backoff_schedule[min(fail_count - 1, len(backoff_schedule) - 1)]
-                    backoff[bkey] = {
-                        "source_sha256": entry["source_sha256"],
-                        "consecutive_failures": fail_count,
-                        "next_retry_ts": now_ts + delay,
-                        "last_error": "; ".join(details)[:500],
-                    }
-                elif status in {"success", "not_applicable"}:
-                    backoff.pop(bkey, None)
-                hashes = output_hashes(result, result, self.digest)
-                for rel in hashes:
-                    dest = out / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(result / rel, dest)
-                export_time = now()
-                if status == "success" and kind in {"schematic_pdf", "drc"}:
-                    filename = "schematic.pdf" if kind == "schematic_pdf" else "schematic.drc"
-                    export_time = file_time(out / filename)
-                entry.update(status=status, notes=details, export_time=export_time, reused=False,
-                             outputs_sha256={(out / p).relative_to(snapshot).as_posix(): h
-                                             for p, h in hashes.items()})
-                entries.append(entry)
-        return entries
+            return (not force and old and reusable_status and bkey not in backoff
+                    and cached.get("inputs") == item["inputs"]
+                    and all((old / p).is_file() and self.digest(old / p) == h for p, h in hashes.items()))
 
-    def schematic_pdf(self, item, work, out):
+        def is_in_backoff(item, bkey):
+            binfo = backoff.get(bkey)
+            return bool(not force and binfo and binfo.get("source_sha256") == item["entry"]["source_sha256"]
+                        and now_ts < float(binfo.get("next_retry_ts", 0)))
+
+        # Identify SCH designs eligible for a single merged Capture session (PDF + DRC).
+        sch_by_design = {}
+        for item in items:
+            e = item["entry"]
+            if item["key"] or e["module"] != "SCH" or e["file_type"] not in {"schematic_pdf", "drc"}:
+                continue
+            sch_by_design.setdefault((e["design"], e["source_path"]), {})[e["file_type"]] = item
+
+        merged_results = {}
+        merged_temp_dirs = []
+        try:
+            if self.capture.get("automatic_pdf") and self.capture.get("automatic_drc"):
+                for design_key, pair in sch_by_design.items():
+                    if set(pair) != {"schematic_pdf", "drc"}:
+                        continue
+                    pdf_item, drc_item = pair["schematic_pdf"], pair["drc"]
+                    pdf_k = ("SCH", design_key[0], "schematic_pdf", design_key[1])
+                    drc_k = ("SCH", design_key[0], "drc", design_key[1])
+                    pdf_bk = "|".join(str(x or "") for x in pdf_k)
+                    drc_bk = "|".join(str(x or "") for x in drc_k)
+                    if (is_reusable(pdf_item, pdf_k, pdf_bk) or is_reusable(drc_item, drc_k, drc_bk)
+                            or is_in_backoff(pdf_item, pdf_bk) or is_in_backoff(drc_item, drc_bk)):
+                        continue
+                    if ((self.request_dir(pdf_item) / "schematic.pdf").is_file()
+                            or (self.request_dir(drc_item) / "schematic.drc").is_file()):
+                        continue
+                    self.prepare(pdf_item)
+                    self.prepare(drc_item)
+                    tmp_ctx = tempfile.TemporaryDirectory(dir=self.auto / "staging", prefix="review-merged-",
+                                                          ignore_cleanup_errors=True)
+                    tmp_path = Path(tmp_ctx.__enter__())
+                    merged_temp_dirs.append(tmp_ctx)
+                    try:
+                        self.progress("Capture · 导出原理图 PDF 并运行 DRC")
+                        folder = self.capture_artifact_merged(pdf_item, drc_item, tmp_path)
+                        merged_results[design_key] = (folder, None)
+                    except Exception as exc:
+                        logging.exception("Capture 合并会话失败 %s", design_key[0])
+                        merged_results[design_key] = (None, str(exc))
+
+            entries = []
+            for item in items:
+                entry = dict(item["entry"], inputs=item["inputs"], outputs_sha256={}, export_time=None)
+                module, design, kind = entry["module"], entry["design"], entry["file_type"]
+                if item["key"]:
+                    entry.update(status=item["key"], notes=[str(item["inputs"]["settings"].get("source", ""))])
+                    entries.append(entry)
+                    continue
+                key = (module, design, kind, entry["source_path"])
+                bkey = "|".join(str(x or "") for x in key)
+                cached = previous.get(key, {})
+                hashes = cached.get("outputs_sha256", {})
+                if is_reusable(item, key, bkey):
+                    for rel in hashes:
+                        dest = snapshot / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(old / rel, dest)
+                    backoff.pop(bkey, None)
+                    entries.append(dict(cached, reused=True))
+                    continue
+                binfo = backoff.get(bkey)
+                if is_in_backoff(item, bkey):
+                    retry_str = datetime.datetime.fromtimestamp(binfo["next_retry_ts"]).astimezone().isoformat(timespec="seconds")
+                    logging.warning("跳过退避中的导出项 %s（连续失败 %s 次，下次重试 %s）：%s",
+                                    bkey, binfo.get("consecutive_failures"), retry_str, binfo.get("last_error"))
+                    entry.update(
+                        status="failed",
+                        notes=[f"异常退避中（连续失败 {binfo.get('consecutive_failures', 1)} 次，下次重试 {retry_str}）。上次错误：{binfo.get('last_error', '')}"],
+                        export_time=now(),
+                        reused=False,
+                        outputs_sha256={},
+                    )
+                    entries.append(entry)
+                    continue
+                self.progress({"board": "解析 PCB · IPC-2581", "schematic_pdf": "处理原理图 PDF",
+                               "drc": "处理设计规则检查报告", "pcb_netlist": "解析原理图网表"}.get(kind, "处理工程数据"))
+                out = snapshot / module / design
+                out.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=self.auto / "staging", prefix="review-",
+                                                 ignore_cleanup_errors=True) as temp:
+                    result = Path(temp) / "output"
+                    result.mkdir()
+                    try:
+                        design_key = (design, entry["source_path"])
+                        if module == "SCH" and kind in {"schematic_pdf", "drc"} and design_key in merged_results:
+                            m_folder, m_err = merged_results[design_key]
+                            if kind == "schematic_pdf":
+                                status, details = self.schematic_pdf(item, Path(temp), result,
+                                                                     merged_folder=m_folder, merged_error=m_err)
+                            else:
+                                status, details = self.drc(item, Path(temp), result,
+                                                           merged_folder=m_folder, merged_error=m_err)
+                        else:
+                            status, details = getattr(self, kind)(item, Path(temp), result)
+                    except Exception as error:
+                        logging.exception("审查导出失败 %s %s", entry["source_path"], kind)
+                        status, details = "failed", [str(error)]
+                        shutil.rmtree(result)
+                        result.mkdir()
+                    if (kind == "schematic_pdf" and status == "awaiting_export"
+                            and cached.get("source_sha256") != entry["source_sha256"]
+                            and cached.get("status") in {"success", "stale"}):
+                        status = "stale"
+                        details.insert(0, "DSN 已保存新版本，等待从新工作副本导出。")
+                    auto_err = (kind in {"schematic_pdf", "drc"}
+                                and status in {"awaiting_export", "awaiting_drc"}
+                                and any(any(tok in d.casefold() for tok in (
+                                    "弹窗", "许可证", "超时", "失败", "退出", "异常",
+                                    "timeout", "error", "failed", "custom drc", "unavailable", "missing", "require interactive"))
+                                        for d in details))
+                    if status in {"failed", "partial"} or auto_err:
+                        prev_fail = binfo.get("consecutive_failures", 0) if (binfo and binfo.get("source_sha256") == entry["source_sha256"]) else 0
+                        fail_count = prev_fail + 1
+                        delay = backoff_schedule[min(fail_count - 1, len(backoff_schedule) - 1)]
+                        backoff[bkey] = {
+                            "source_sha256": entry["source_sha256"],
+                            "consecutive_failures": fail_count,
+                            "next_retry_ts": now_ts + delay,
+                            "last_error": "; ".join(details)[:500],
+                        }
+                    elif status in {"success", "not_applicable"}:
+                        backoff.pop(bkey, None)
+                    hashes = output_hashes(result, result, self.digest)
+                    for rel in hashes:
+                        dest = out / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(result / rel, dest)
+                    export_time = now()
+                    if status == "success" and kind in {"schematic_pdf", "drc"}:
+                        filename = "schematic.pdf" if kind == "schematic_pdf" else "schematic.drc"
+                        export_time = file_time(out / filename)
+                    entry.update(status=status, notes=details, export_time=export_time, reused=False,
+                                 outputs_sha256={(out / p).relative_to(snapshot).as_posix(): h
+                                                 for p, h in hashes.items()})
+                    entries.append(entry)
+            return entries
+        finally:
+            for ctx in merged_temp_dirs:
+                ctx.__exit__(None, None, None)
+
+    def schematic_pdf(self, item, work, out, merged_folder=None, merged_error=None):
         folder = self.prepare(item)
         error = []
-        if self.capture.get("automatic_pdf"):
+        if merged_folder is not None or merged_error is not None:
+            try:
+                if merged_error is not None:
+                    raise RuntimeError(merged_error)
+                task_err = self._read_merged_task_error(merged_folder, "pdf")
+                if task_err:
+                    raise RuntimeError(task_err)
+                pages, pdf = self.accept_pdf(item, merged_folder, out)
+                return "success", self.pdf_notes(item, pages, pdf, "后台 Capture（合并会话）")
+            except Exception as exc:
+                logging.exception("原理图后台合并会话 PDF 未完成")
+                shutil.rmtree(out)
+                out.mkdir()
+                error.append(str(exc))
+        elif self.capture.get("automatic_pdf"):
             try:
                 automatic = self.capture_artifact(item, work, "schematic_pdf")
                 pages, pdf = self.accept_pdf(item, automatic, out)
@@ -422,10 +658,22 @@ class Project:
         return [f"{method} 原生矢量 PDF，共 {pages} 页",
                 f"导出时间 {file_time(pdf)}。源保存时间 {item['entry']['source_saved_at']}"]
 
-    def drc(self, item, work, out):
+    def drc(self, item, work, out, merged_folder=None, merged_error=None):
         folder = self.prepare(item)
         error = []
-        if self.capture.get("automatic_drc"):
+        if merged_folder is not None or merged_error is not None:
+            try:
+                if merged_error is not None:
+                    raise RuntimeError(merged_error)
+                task_err = self._read_merged_task_error(merged_folder, "drc")
+                if task_err:
+                    raise RuntimeError(task_err)
+                notes = self.accept_drc(item, merged_folder, out)
+                return "success", ["后台合并会话回放整份设计 DRC"] + notes
+            except Exception as exc:
+                logging.exception("原理图后台合并会话 DRC 未完成")
+                error.append(str(exc))
+        elif self.capture.get("automatic_drc"):
             try:
                 automatic = self.capture_artifact(item, work, "drc")
                 notes = self.accept_drc(item, automatic, out)
@@ -527,6 +775,7 @@ class Project:
 
         if not deferred:
             try:
+                self.progress("Allegro · 提取布线与约束")
                 notes.extend(self.board_plot(board, work, item["entry"]["source_sha256"], out))
                 plot_ok = True
             except Exception as error:
@@ -623,6 +872,7 @@ class Project:
                 copper.append(f"{name}.pdf = {layer}")
             else:
                 continue
+            self.progress(f"生成 PCB 图纸 · {name}")
             args = [str(self.bin / "pdf_out.exe"), plotted.name, "-o", name,
                     "-f", film, "-B", "-P", "-a"]
             if tag == "film":

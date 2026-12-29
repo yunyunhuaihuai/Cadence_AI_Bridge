@@ -9,6 +9,8 @@
     "snapshot_batch": "D:\\Cadence_Sync\\_Automation\\config\\snapshot.ffs_batch",
     "latest_batch": "D:\\Cadence_Sync\\_Automation\\config\\latest.ffs_batch",
     "sync_enabled": false,
+    "publish_dir": "D:/DriveMirror/Cadence_Sync",
+    "notify_enabled": true,
     "timeout_seconds": 60,
     "stability_wait_seconds": 1.5,
     "backoff_seconds": [60, 300, 900, 1800],
@@ -21,6 +23,7 @@
         "capture_postscript_printer": "OrCADPS_17.4",
         "capture": {
             "worker_revision": 2,
+            "hidden_desktop": true,
             "automatic_pdf": true,
             "automatic_drc": true,
             "timeout_seconds": 90,
